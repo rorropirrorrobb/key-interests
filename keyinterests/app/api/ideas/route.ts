@@ -9,7 +9,8 @@ const systemPrompt = `Eres KeyInterests, un estratega de microemprendimientos es
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const interests = Array.isArray(body.interests) ? body.interests.map(String).slice(0, 12) : [];
+    const interests = Array.isArray(body.interests) ? body.interests.map((value: unknown) => String(value).trim()).filter(Boolean).slice(0, 30) : [];
+    const specificInterest = String(body.specificInterest || '').trim().slice(0, 160);
     const skills = Array.isArray(body.skills) ? body.skills.map(String).slice(0, 8) : [];
     const budget = String(body.budget || 'Menos de $50');
     const time = String(body.time || '5 horas por semana');
@@ -20,7 +21,7 @@ export async function POST(req: NextRequest) {
     if (!interests.length) return NextResponse.json({ error: 'Selecciona al menos un interés.' }, { status: 400 });
     if (!process.env.OPENAI_API_KEY) return NextResponse.json({ error: 'Falta configurar OPENAI_API_KEY en las variables de entorno.' }, { status: 503 });
 
-    const userPrompt = `Crea 3 oportunidades de negocio personalizadas con este perfil:\nIntereses: ${interests.join(', ')}\nHabilidades: ${skills.join(', ') || 'No especificadas'}\nPresupuesto inicial: ${budget}\nTiempo disponible: ${time}\nUbicación/mercado: ${location}\nObjetivo: ${goal}\nContexto adicional: ${extra || 'Ninguno'}.\n\nNo repitas la misma idea con distintos nombres. Al menos una debe poder probarse en 7 días con presupuesto bajo. Explica cómo conseguir el primer cliente sin depender de publicidad pagada.`;
+    const userPrompt = `Crea 3 oportunidades de negocio personalizadas con este perfil:\nInterés específico prioritario: ${specificInterest || 'No especificado'}. ${specificInterest ? 'Este es el tema central: genera oportunidades directamente relacionadas con él. No lo diluyas ni lo sustituyas por los demás intereses; usa los otros intereses solo como combinaciones opcionales.' : ''}\nOtros intereses: ${interests.join(', ')}\nHabilidades: ${skills.join(', ') || 'No especificadas'}\nPresupuesto inicial: ${budget}\nTiempo disponible: ${time}\nUbicación/mercado: ${location}\nObjetivo: ${goal}\nContexto adicional: ${extra || 'Ninguno'}.\n\nNo repitas la misma idea con distintos nombres. Al menos una debe poder probarse en 7 días con presupuesto bajo. Explica cómo conseguir el primer cliente sin depender de publicidad pagada.`;
 
     const baseUrl = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
     const aiResponse = await fetch(`${baseUrl}/chat/completions`, {
@@ -54,12 +55,14 @@ export async function POST(req: NextRequest) {
 
     const supabase = getSupabaseAdmin();
     let saved = false;
+    let saveError: string | undefined;
+    if (supabase && !sessionId) saveError = 'No se pudo guardar: falta el identificador de esta sesión. Recarga la página e inténtalo de nuevo.';
     if (supabase && sessionId) {
-      const { error } = await supabase.from('ideas').insert({ session_id: sessionId, profile: { interests, skills, budget, time, location, goal }, ideas });
-      if (error) console.error('Supabase save error:', error.message);
+      const { error } = await supabase.from('ideas').insert({ session_id: sessionId, profile: { interests, specificInterest, skills, budget, time, location, goal }, ideas });
+      if (error) { console.error('Supabase save error:', error.message); saveError = `No se pudo guardar en Supabase: ${error.message}`; }
       else saved = true;
     }
-    return NextResponse.json({ ideas, saved });
+    return NextResponse.json({ ideas, saved, supabaseConfigured: Boolean(supabase), saveError });
   } catch (error) {
     console.error(error);
     return NextResponse.json({ error: error instanceof Error ? error.message : 'Ocurrió un error inesperado.' }, { status: 500 });
@@ -67,11 +70,24 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
-  const sessionId = req.nextUrl.searchParams.get('sessionId');
-  if (!sessionId) return NextResponse.json({ history: [] });
-  const supabase = getSupabaseAdmin();
-  if (!supabase) return NextResponse.json({ history: [], configured: false });
-  const { data, error } = await supabase.from('ideas').select('id, created_at, profile, ideas').eq('session_id', sessionId).order('created_at', { ascending: false }).limit(10);
-  if (error) return NextResponse.json({ error: 'No se pudo cargar el historial.' }, { status: 500 });
-  return NextResponse.json({ history: data || [], configured: true });
+  try {
+    const sessionId = req.nextUrl.searchParams.get('sessionId');
+    if (!sessionId) return NextResponse.json({ history: [], configured: true });
+    const supabase = getSupabaseAdmin();
+    if (!supabase) return NextResponse.json({ history: [], configured: false });
+    const { data, error } = await supabase
+      .from('ideas')
+      .select('id, created_at, profile, ideas')
+      .eq('session_id', sessionId)
+      .order('created_at', { ascending: false })
+      .limit(20);
+    if (error) {
+      console.error('Supabase history error:', error.message);
+      return NextResponse.json({ error: `Supabase no pudo leer la tabla ideas: ${error.message}` }, { status: 500 });
+    }
+    return NextResponse.json({ history: data || [], configured: true });
+  } catch (error) {
+    console.error('History API error:', error);
+    return NextResponse.json({ error: 'Error inesperado al consultar el historial.' }, { status: 500 });
+  }
 }
